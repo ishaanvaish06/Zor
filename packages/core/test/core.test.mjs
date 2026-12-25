@@ -1,6 +1,102 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { MarkSet, ZorvDoc, ZorvList, ZorvMap } from '../dist/index.js';
+
+const wasmBytes = new Uint8Array(
+  readFileSync(fileURLToPath(new URL('../dist/wasm/crdt_engine.wasm', import.meta.url))),
+);
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function assertRejectsCleanly(bytes, label) {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await assert.rejects(
+      withTimeout(ZorvDoc.create(1n, { wasmBytes: bytes }), 1000, label),
+      (error) => {
+        assert.ok(!/timed out after/.test(error.message), `${label} hung: ${error.message}`);
+        assert.ok(
+          error instanceof WebAssembly.CompileError,
+          `expected WebAssembly.CompileError, got ${error.constructor.name}: ${error.message}`,
+        );
+        return true;
+      },
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, [], `${label} produced unhandled rejections`);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+}
+
+test('ZorvDoc.create instantiates a WASM view with non-zero byteOffset inside a larger buffer', async () => {
+  const prefix = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03]);
+  const suffix = new Uint8Array([0xca, 0xfe, 0xba, 0xbe, 0x99]);
+  const padded = new Uint8Array(prefix.byteLength + wasmBytes.byteLength + suffix.byteLength);
+  padded.set(prefix, 0);
+  padded.set(wasmBytes, prefix.byteLength);
+  padded.set(suffix, prefix.byteLength + wasmBytes.byteLength);
+  const view = padded.subarray(prefix.byteLength, prefix.byteLength + wasmBytes.byteLength);
+  assert.equal(view.byteOffset, prefix.byteLength);
+  assert.ok(view.byteLength < view.buffer.byteLength);
+
+  const doc = await withTimeout(
+    ZorvDoc.create(1n, { wasmBytes: view }),
+    1000,
+    'embedded wasm view',
+  );
+  try {
+    doc.insert(0, 'hello view');
+    assert.equal(doc.getText(), 'hello view');
+  } finally {
+    doc.destroy();
+  }
+});
+
+test('ZorvDoc.create instantiates a standard full WASM Uint8Array', async () => {
+  const full = new Uint8Array(wasmBytes);
+  assert.equal(full.byteOffset, 0);
+  assert.equal(full.byteLength, full.buffer.byteLength);
+
+  const doc = await withTimeout(
+    ZorvDoc.create(2n, { wasmBytes: full }),
+    1000,
+    'full wasm bytes',
+  );
+  try {
+    doc.insert(0, 'hello full');
+    assert.equal(doc.getText(), 'hello full');
+  } finally {
+    doc.destroy();
+  }
+});
+
+test('ZorvDoc.create rejects cleanly for truncated WASM bytes', async () => {
+  await assertRejectsCleanly(wasmBytes.subarray(0, 16), 'truncated wasm bytes');
+});
+
+test('ZorvDoc.create rejects cleanly for a view of invalid bytes inside a larger buffer', async () => {
+  const backing = new Uint8Array(wasmBytes.byteLength + 32);
+  backing.set(wasmBytes, 0);
+  backing.fill(0xff, wasmBytes.byteLength);
+  const invalidView = backing.subarray(wasmBytes.byteLength);
+  assert.notEqual(invalidView.byteOffset, 0);
+  assert.ok(invalidView.byteLength < invalidView.buffer.byteLength);
+
+  await assertRejectsCleanly(invalidView, 'invalid wasm view');
+});
 
 test('ZorvDoc insert, delete, delta sync, undo/redo, undo serialize, and compactSnapshotAt', async () => {
   const p1 = await ZorvDoc.create(1n);

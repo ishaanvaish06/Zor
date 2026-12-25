@@ -102,16 +102,21 @@ export function setDefaultWasmLoader(loader: WasmLoader): void {
 }
 
 export function instantiateWithBytes(bytes: Uint8Array): Promise<CrdtWasmModule> {
-  return createModule({
-    instantiateWasm(
-      imports: WebAssembly.Imports,
-      successCallback: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => void,
-    ) {
-      void WebAssembly.instantiate(bytes.buffer as ArrayBuffer, imports).then(({ instance, module }) => {
-        successCallback(instance, module);
-      });
-      return {};
-    },
+  const wasmBytes = bytes.slice();
+  return new Promise<CrdtWasmModule>((resolve, reject) => {
+    createModule({
+      instantiateWasm(
+        imports: WebAssembly.Imports,
+        successCallback: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => void,
+      ) {
+        void WebAssembly.instantiate(wasmBytes, imports)
+          .then(({ instance, module }) => {
+            successCallback(instance, module);
+          })
+          .catch(reject);
+        return {};
+      },
+    }).then(resolve, reject);
   });
 }
 
